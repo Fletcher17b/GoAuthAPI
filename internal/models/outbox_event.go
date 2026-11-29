@@ -28,9 +28,12 @@ const (
 	UserPasswordResetRequired  EventType = "user.password_reset.required"
 	UserPasswordResetSucceeded EventType = "user.password_reset.succeeded"
 
-	EmailVerificationRequested  EventType = "email.verification.requested"
-	EmailPasswordResetRequested EventType = "email.password_reset.requested"
-	EmailNewDeviceLogin         EventType = "email.new_device_login"
+	EmailVerificationRequested         EventType = "email.verification.requested"
+	EmailConsumerVerificationRequested EventType = "email.verification.requested"
+	EmailPasswordResetRequested        EventType = "email.password_reset.requested"
+	EmailNewDeviceLogin                EventType = "email.new_device_login"
+
+	ConsumerCreated EventType = "consumer.created"
 )
 
 type EventEnvelope struct {

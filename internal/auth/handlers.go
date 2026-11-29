@@ -159,38 +159,6 @@ func ClientIP(r *http.Request) string {
 	return ""
 }
 
-// registerHandler godoc
-// @Summary      Register a new user
-// @Description  Creates a new user account using email and password.
-// @Tags         auth
-// @Accept       json
-// @Produce      json
-// @Param        request body object{email=string,password=string} true "Registration request"
-// @Success      201
-// @Failure      400 {object} ErrorResponse
-// @Failure      409 {object} ErrorResponse
-// @Router       /register [post]
-func registerHandler(s *Service) http.HandlerFunc { //nolint:unused
-	return func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			Email    string `json:"email"`
-			Password string `json:"password"`
-		}
-
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, "invalid payload", http.StatusBadRequest)
-			return
-		}
-
-		if err := s.Register(r.Context(), req.Email, req.Password); err != nil {
-			respondJSONError(w, err)
-			return
-		}
-
-		w.WriteHeader(http.StatusCreated)
-	}
-}
-
 // signupHandler godoc
 // @Summary      Sign up a new user
 // @Description  signupHandler acts as a more complex register endpoint that works with the message broker to create a user across multiple consumer APIs, accepts (should) username
@@ -736,23 +704,15 @@ func healthhandler(logger *slog.Logger, db *sql.DB) http.HandlerFunc {
 func RegisterRoutes(
 	app app.App,
 	r chi.Router,
+	service *Service,
 	db *sql.DB,
 	app_url string,
 ) {
 
-	/* nts: this look fucking ugly use the fucking struct */
-
-	service := NewService(
-		db,
-		app_url,
-		app,
-	)
-
 	r.Route("/auth", func(r chi.Router) {
 
-		/*  Two endpoints one to request and one to verify		*/
 		r.Group(func(r chi.Router) {
-			r.Use(TenantMiddleware(app.TenantRepo))
+			r.Use(TenantMiddleware(app.ConsumerRepo))
 			r.Use(RateLimitMiddleware(app.RedisLimiter, app.Logger))
 
 			r.Get("/send-resetemail", sendResetPasswordEmailHandler(service))
@@ -766,10 +726,12 @@ func RegisterRoutes(
 
 			r.Get("/verify-email", verifyEmailHandler(app.Logger, service))
 			r.Post("/resend-verification", resendVerificationHandler(service))
+
+			r.Post("/consumer/signup", ConsumerSignupHandler(service))
 		})
 
 		r.Group(func(r chi.Router) {
-			r.Use(TenantMiddleware(app.TenantRepo))
+			r.Use(TenantMiddleware(app.ConsumerRepo))
 			r.Use(JWTMiddleware(app.PublicKey))
 			r.Get("/me", meHandler())
 			r.Post("/revoke-all", revokeAllHandler(service))
@@ -789,28 +751,3 @@ func RegisterRoutes(
 
 	})
 }
-
-// Legacy types:
-/* type EmailVerificationRequestPayload struct {
-	UserID uuid.UUID `json:"user_id"`
-	Email  string    `json:"email"`
-
-	EventID         uuid.UUID `json:"event_id"`
-	VerificationUrl string    `json:"verification_url"`
-	ExpiresAt       time.Time `json:"expires_at"`
-} */
-
-/*
-	 type PasswordChangePayload struct {
-		Email  string `json:"email"`
-		Tenant string `json:"tenant"`
-		IP     string `json:"ip"`
-	}
-*/
-/* type PasswordResetRequestedPayload struct {
-	Email     string `json:"email"`
-	ResetLink string `json:"reset_link"`
-	IP        string `json:"ip"`
-	Tenant    string `json:"tenant"`
-}
-*/

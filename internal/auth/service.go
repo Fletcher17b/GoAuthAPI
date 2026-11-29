@@ -3,47 +3,29 @@ package auth
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
+	"log/slog"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
 
 	"AuthAPI/main/internal/auth/app"
-	"AuthAPI/main/internal/auth/mail"
 	"AuthAPI/main/internal/auth/metrics"
 	"AuthAPI/main/internal/crypto"
 	"AuthAPI/main/internal/models"
 )
 
-/*
-const ErrInvalidCredentials error.err = "Invalid Credentials"
-const ErrInvalidToken string = "Invalid Token"
-*/
-
-/*
-	Todo: Switch service struct to use app struct
-*/
-
 type Service struct {
 	db      *sql.DB
 	app_url string
-
-	mailer mail.Mailer
-	app    app.App
+	logger  *slog.Logger //nolint:unused
+	//mailer mail.Mailer
+	app app.App
 }
 
 const suspiciousLoginNotifyAt int64 = 5
-
-/*
-const (
-
-	maxFailedAttempts = 5
-	lockoutWindow     = 15 * time.Minute
-
-)
-*/
 
 func NewService(
 	db *sql.DB,
@@ -59,7 +41,9 @@ func NewService(
 	}
 }
 
+// Deprecated Function
 func (s *Service) Register(ctx context.Context, email, password string) error {
+
 	hash, err := crypto.HashPassword(password)
 	if err != nil {
 		return err
@@ -112,13 +96,10 @@ func (s *Service) Register(ctx context.Context, email, password string) error {
 	}
 
 	// nts: Outdated endpoint no refactor needed
-	go s.mailer.SendVerificationEmail(email, rawToken) //nolint:errcheck
 
 	return nil
 
 }
-
-// nts: TODO: refactor databuilder to return a collapsed struct instead of a bunch of models
 
 type SignUpDataBundle struct {
 	User                   *models.User
@@ -132,8 +113,8 @@ type SignUpDataBundle struct {
 	PlainEmailToken   string
 }
 
-// signupDataBuilder is a helper function that constructs and fills out the models used in the operation.
-// Returns (User, EmailVerificationToken, RefreshToken, OutboxEvent, UserInfo, plainRefreshToken, error) models
+// helper function that constructs and fills out the models used in the signup operation.
+// Returns the DataBundle (see above)
 func (s *Service) signUpDataBuilder(
 	email, username, password, clientID, tenantN string,
 	tenantID uuid.UUID,
@@ -264,7 +245,8 @@ func (s *Service) signUpDataBuilder(
 	}, nil
 }
 
-// signUpTransaction transaction takes the prebuilt models and commits them in a single transaction
+// signUpTransaction transaction takes the prebuilt models and commits them
+// in a single atomic transaction
 func (s *Service) signUpTransaction(
 	ctx context.Context,
 	user *models.User,
@@ -397,29 +379,71 @@ func (s *Service) ResendVerification(ctx context.Context, email string) error {
 		return nil
 	}
 
-	_ = s.app.EmailRepo.DeleteByUserID(ctx, user.ID)
+	_ = s.app.EmailRepo.DeleteByUserID(ctx, user.ID) //invalidate previous
 
-	rawToken := uuid.NewString()
-	tokenHash := crypto.HashToken(rawToken, s.app.TokenSecret)
-
-	tokenid, err := uuid.NewV7()
+	EmailEventID, err := uuid.NewV7()
+	if err != nil {
+		return err
+	}
+	emailPlainToken, emailVerificationToken,
+		err := GenerateEmailVerificationToken(user.ID, s.app.TokenSecret)
 	if err != nil {
 		return err
 	}
 
-	token := &models.EmailVerificationToken{
-		ID:        tokenid,
-		UserID:    user.ID,
-		TokenHash: tokenHash,
-		ExpiresAt: time.Now().Add(24 * time.Hour),
-		CreatedAt: time.Now(),
+	verificationURL := VerifyEmailURLConstructor(s.app_url, emailPlainToken)
+
+	payloadData := models.EmailVerificationRequestPayload{
+		VerificationUrl: verificationURL,
+		ExpiresAt:       emailVerificationToken.ExpiresAt,
 	}
 
-	if err := s.app.EmailRepo.Create(ctx, token); err != nil {
+	emailPayload := models.EmailPayloadContext{
+		Tenant:      tenant.TenantName,
+		UserID:      user.ID,
+		Email:       user.Email,
+		Username:    user.Username,
+		EventID:     EmailEventID,
+		PayloadData: payloadData,
+	}
+
+	jsoned_payload, err := json.Marshal(emailPayload)
+	if err != nil {
+		return err
+	}
+	now := time.Now()
+
+	emailVerificationEvent := &models.OutboxEvent{
+		ID:          EmailEventID,
+		EventType:   models.EmailConsumerVerificationRequested,
+		Status:      models.StatusPending,
+		Payload:     jsoned_payload,
+		NextRetryAt: now,
+		CreatedAt:   now,
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	if err := s.app.OutboxRepo.CreateTx(ctx, tx, emailVerificationEvent); err != nil {
 		return err
 	}
 
-	return s.mailer.SendVerificationEmail(user.Email, rawToken)
+	if err := s.app.EmailRepo.Create(ctx, emailVerificationToken); err != nil {
+		return err
+	}
+
+	err = tx.Commit()
+	if err != nil {
+		return err
+	}
+
+	return nil
 }
 
 /*
@@ -611,49 +635,6 @@ func (s *Service) Login(
 	}
 	metrics.LoginAttemptsTotal.WithLabelValues("success").Inc()
 	return access, refreshPlain, clientID, nil
-}
-
-func (s *Service) enqueueNewDeviceEmailTx( //nolint:unused
-	ctx context.Context,
-	tx *sql.Tx,
-	user *models.User,
-	tenant *models.Tenant,
-	dev DeviceInfo,
-) error {
-	eventID, err := uuid.NewV7()
-	if err != nil {
-		return err
-	}
-
-	now := time.Now()
-
-	payload, err := json.Marshal(models.EmailPayloadContext{
-		Tenant:  tenant.TenantName,
-		UserID:  user.ID,
-		Email:   user.Email,
-		EventID: eventID,
-		IP:      dev.IP,
-		PayloadData: models.NewDeviceLoginPayload{
-			UserAgent:        dev.UserAgent,
-			IP:               dev.IP,
-			LoginAt:          now,
-			SecureAccountURL: s.app_url + "/forgot-password", // point at your frontend route
-		},
-	})
-	if err != nil {
-		return err
-	}
-
-	return s.app.OutboxRepo.CreateTx(ctx, tx, &models.OutboxEvent{
-		ID:            eventID,
-		AggregateType: "user",
-		AggregateID:   user.ID,
-		EventType:     models.EmailNewDeviceLogin,
-		Status:        models.StatusPending,
-		Payload:       payload,
-		CreatedAt:     now,
-		NextRetryAt:   now,
-	})
 }
 
 func (s *Service) rotateHelper(ctx context.Context, refreshToken string) (string, *models.RefreshToken, error) {
@@ -1067,10 +1048,136 @@ func (s *Service) ResetPassword(ctx context.Context, rawToken string, newPasswor
 	return tx.Commit()
 }
 
-/* func (s *Service) ConsumerSignUp(ctx context.Context, consumer ConsumerSignupPacket)
+type consumersignupbundle struct {
+	create      *models.OutboxEvent
+	createemail *models.OutboxEvent
+}
 
-func (s *Service) ConsumerConfirmation(ctx context.Context)
-*/
+func (s *Service) consumerSignupOutboxing(newconsumer *models.Tenant) (*consumersignupbundle, error) {
+
+	OBXE_CrteID, err := uuid.NewV7()
+	if err != nil {
+		return nil, err
+	}
+
+	OBXE_CrtdEmailID, err := uuid.NewV7()
+	if err != nil {
+		return nil, err
+	}
+
+	// Consumer Create Outbox Event
+	obxe_crte_payload, err := json.Marshal(newconsumer)
+	if err != nil {
+		return nil, err
+	}
+
+	// nts: TODO: Create EmailVerificationToken specific method
+	emailPlainToken, emailVerificationToken,
+		err := GenerateEmailVerificationToken(newconsumer.ID, s.app.TokenSecret)
+	if err != nil {
+		return nil, err
+	}
+	verificationURL := VerifyEmailURLConstructor(s.app_url, emailPlainToken)
+	EmailpayloadData := models.EmailVerificationRequestPayload{
+		VerificationUrl: verificationURL,
+		ExpiresAt:       emailVerificationToken.ExpiresAt,
+	}
+
+	emailPayload := models.EmailPayloadContext{
+		Tenant:      newconsumer.Name,
+		UserID:      uuid.Nil,
+		Email:       newconsumer.Email,
+		Username:    nil,
+		EventID:     OBXE_CrtdEmailID,
+		PayloadData: EmailpayloadData,
+	}
+
+	emailPayloadMarshalled, err := json.Marshal(emailPayload)
+	if err != nil {
+		return nil, err
+	}
+
+	bundle := &consumersignupbundle{}
+	now := time.Now()
+
+	bundle.create = &models.OutboxEvent{
+		ID:          OBXE_CrteID,
+		EventType:   models.ConsumerCreated,
+		Payload:     obxe_crte_payload,
+		Status:      models.StatusPending,
+		NextRetryAt: now,
+		CreatedAt:   now,
+	}
+
+	bundle.createemail = &models.OutboxEvent{
+		ID:          OBXE_CrtdEmailID,
+		EventType:   models.EmailConsumerVerificationRequested,
+		Payload:     emailPayloadMarshalled,
+		Status:      models.StatusPending,
+		NextRetryAt: now,
+		CreatedAt:   now,
+	}
+
+	return bundle, nil
+}
+
+func (s *Service) ConsumerSignup(ctx context.Context, newconsumer models.Tenant) error {
+
+	DuplicateCheck, err := s.app.ConsumerRepo.FindByTenantName(ctx, newconsumer.TenantName)
+	if err != nil {
+		return err
+	}
+
+	if DuplicateCheck != nil {
+		return errors.New("duplicate Slug")
+	}
+
+	var err2 error
+	newconsumer.ID, err2 = uuid.NewV7()
+	if err2 != nil {
+		return err2
+	}
+
+	newconsumer.Status = models.TenantStatusPending
+	now := time.Now()
+	newconsumer.UpdatedAt, newconsumer.CreatedAt = now, now
+
+	bundle, err := s.consumerSignupOutboxing(&newconsumer)
+	if err != nil {
+		return err
+	}
+
+	// Outboxing
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	// Add Consumer Interface to Service
+
+	if err := s.app.ConsumerRepo.CreateConsumerTx(ctx, tx, &newconsumer); err != nil {
+		return err
+	}
+
+	if err := s.app.OutboxRepo.CreateTx(ctx, tx, bundle.createemail); err != nil {
+		return err
+	}
+
+	if err := s.app.OutboxRepo.CreateTx(ctx, tx, bundle.create); err != nil {
+		return err
+	}
+
+	err = tx.Commit()
+	if err != nil {
+		return err
+	}
+
+	return nil
+}
+
 // Helpers
 
 func wrapUserCreateError(err error) error {

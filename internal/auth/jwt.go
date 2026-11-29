@@ -9,7 +9,6 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
-	"strings"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -171,7 +170,7 @@ func signClientID(id uuid.UUID, secret []byte) string {
 	return id.String() + "." + hex.EncodeToString(m.Sum(nil))[:16]
 }
 
-func verifyClientID(s string, secret []byte) (uuid.UUID, bool) { //nolint:unused
+/* func verifyClientID(s string, secret []byte) (uuid.UUID, bool) { //nolint:unused
 	raw, sig, ok := strings.Cut(s, ".")
 	if !ok {
 		return uuid.Nil, false
@@ -192,4 +191,4 @@ func verifyClientID(s string, secret []byte) (uuid.UUID, bool) { //nolint:unused
 	}
 
 	return id, true
-}
+} */

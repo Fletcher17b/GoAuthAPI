@@ -41,7 +41,7 @@ func ExecuteMigrations(db *sql.DB, dirPath string, logger *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("acquiring connection for migrations: %w", err)
 	}
-	defer conn.Close()
+	defer conn.Close() //nolint:errcheck
 
 	if _, err := conn.ExecContext(ctx, `SELECT pg_advisory_lock($1)`, migrationsLockKey); err != nil {
 		return fmt.Errorf("acquiring migration lock: %w", err)
@@ -122,7 +122,7 @@ func loadApplied(ctx context.Context, conn *sql.Conn) (map[string]string, error)
 	if err != nil {
 		return nil, fmt.Errorf("reading %s: %w", migrationsTable, err)
 	}
-	defer rows.Close()
+	defer rows.Close() //nolint:errcheck
 
 	applied := make(map[string]string)
 	for rows.Next() {

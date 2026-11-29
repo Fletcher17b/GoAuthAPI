@@ -20,8 +20,8 @@ INSERT INTO tenants (
     public_key, allowed_origins, created_at, updated_at
 ) VALUES (
     '00000000-0000-0000-0000-000000000002',
-    'interal',
-    'internal handler',
+    'internal',
+    'internal',
     'non',
     'non',
     'active',

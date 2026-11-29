@@ -1,5 +1,5 @@
 CREATE SCHEMA IF NOT EXISTS public;
-SET search_path TO public;
+--SET search_path TO public;
 
 
 CREATE TABLE IF NOT EXISTS users (
@@ -120,7 +120,7 @@ CREATE TABLE IF NOT EXISTS tenants (
     status TEXT NOT NULL,
     CHECK (status IN ('pending', 'active', 'suspended')),
 
-    public_key TEXT NOT NULL,
+    public_key TEXT,
     apikey_id UUID,
     allowed_origins JSONB,
     

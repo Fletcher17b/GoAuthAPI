@@ -30,33 +30,36 @@ type DeviceInfo struct {
 	IP        string
 }
 
-const deviceCookie = "device_id" //nolint:unused
+//const deviceCookie = "device_id" //nolint:unused
 
+/*
 func deviceFromRequest(w http.ResponseWriter, r *http.Request) DeviceInfo { //nolint:unused
-	id := strings.TrimSpace(r.Header.Get("X-Device-ID"))
-	if id == "" {
-		if c, err := r.Cookie(deviceCookie); err == nil {
-			id = c.Value
+
+	 	id := strings.TrimSpace(r.Header.Get("X-Device-ID"))
+		if id == "" {
+			if c, err := r.Cookie(deviceCookie); err == nil {
+				id = c.Value
+			}
 		}
-	}
-	if _, err := uuid.Parse(id); err != nil { // reject junk / oversized values
-		id = uuid.NewString()
-		http.SetCookie(w, &http.Cookie{
-			Name:     deviceCookie,
-			Value:    id,
-			Path:     "/",
-			MaxAge:   400 * 24 * 3600,
-			HttpOnly: true,
-			Secure:   true,
-			SameSite: http.SameSiteLaxMode,
-		})
-	}
-	ua := r.UserAgent()
-	if len(ua) > 256 {
-		ua = ua[:256]
-	}
-	return DeviceInfo{ID: id, UserAgent: ua, IP: ClientIP(r)}
-}
+		if _, err := uuid.Parse(id); err != nil { // reject junk / oversized values
+			id = uuid.NewString()
+			http.SetCookie(w, &http.Cookie{
+				Name:     deviceCookie,
+				Value:    id,
+				Path:     "/",
+				MaxAge:   400 * 24 * 3600,
+				HttpOnly: true,
+				Secure:   true,
+				SameSite: http.SameSiteLaxMode,
+			})
+		}
+		ua := r.UserAgent()
+		if len(ua) > 256 {
+			ua = ua[:256]
+		}
+		 return DeviceInfo{ID: id, UserAgent: ua, IP: ClientIP(r)}
+	}*/
+
 func RequestIDFromContext(ctx context.Context) string {
 	if id, ok := ctx.Value(ContextRequestID).(string); ok {
 		return id
@@ -158,7 +161,7 @@ func JWTMiddleware(pub *rsa.PublicKey) func(http.Handler) http.Handler {
 	}
 }
 
-func TenantMiddleware(repo tenants.TenantRepository) func(http.Handler) http.Handler {
+func TenantMiddleware(repo tenants.ConsumerRepository) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			tenantName := strings.TrimSpace(r.Header.Get(TenantHeader))
@@ -177,7 +180,6 @@ func TenantMiddleware(repo tenants.TenantRepository) func(http.Handler) http.Han
 				http.Error(w, ErrTenantInactive.Error(), http.StatusForbidden)
 				return
 			}
-
 			ctx := context.WithValue(r.Context(), ContextTenant, tenant)
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
