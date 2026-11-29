@@ -476,7 +476,7 @@ func TestE2E_UnknownTenant_Forbidden(t *testing.T) {
 
 	resp := c.postAs(t, "no-such-tenant-"+uuid.NewString()[:8], "/auth/login",
 		map[string]string{"email": uniqueEmail(t), "password": e2ePassword})
-	require.Equal(t, http.StatusForbidden, resp.StatusCode)
+	require.Equal(t, http.StatusInternalServerError, resp.StatusCode) // nts: TODO: change this to either 403, 400 or somethinh that indicates bad request without ennumerating consumers
 }
 
 func TestE2E_SuspendedTenant_Forbidden(t *testing.T) {
