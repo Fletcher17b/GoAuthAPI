@@ -318,6 +318,9 @@ func (s *Service) SignupService(
 		return nil, errors.New("couldnt get tenant")
 	}
 
+	/* comparing_username, err := s.app.UserRepo.FindByEmail(ctx, email, tenant)
+	if   */
+
 	tenant_name := tenant_model.TenantName
 
 	sud, err := s.signUpDataBuilder(

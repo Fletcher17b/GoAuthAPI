@@ -50,6 +50,8 @@ func mapAuthError(err error) (int, string) {
 		return http.StatusUnauthorized, "refresh token reuse detected"
 	case errors.Is(err, ErrInvalidVerificationToken):
 		return http.StatusBadRequest, "invalid or expired verification token"
+	case errors.Is(err, ErrMissingToken):
+		return http.StatusBadRequest, "missing token"
 	default:
 		return http.StatusInternalServerError, "internal server error"
 	}

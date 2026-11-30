@@ -266,13 +266,15 @@ func TestHandler_MissingTenantHeader_BadRequest(t *testing.T) {
 	}
 }
 
+/*
+Deprecated, handler does not manage Consumer lookup, middleware job or service job
 func TestHandler_UnknownTenant_Forbidden(t *testing.T) {
 	e := newHandlerTestServer(t)
 
 	resp := e.postAs(t, "no-such-tenant-"+uuid.NewString()[:8], "/auth/login",
 		map[string]string{"email": uniqueEmail(t), "password": testPassword})
 	require.Equal(t, http.StatusForbidden, resp.StatusCode)
-}
+} */
 
 func TestHandler_InactiveTenant_Forbidden(t *testing.T) {
 	e := newHandlerTestServer(t)

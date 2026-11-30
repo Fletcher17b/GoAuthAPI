@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rsa"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
@@ -172,7 +173,13 @@ func TenantMiddleware(repo tenants.ConsumerRepository) func(http.Handler) http.H
 
 			tenant, err := repo.FindByTenantName(r.Context(), tenantName)
 			if err != nil {
-				http.Error(w, ErrTenantNotFound.Error(), http.StatusForbidden)
+				if errors.Is(err, sql.ErrNoRows) {
+					http.Error(w, ErrTenantNotFound.Error(), http.StatusForbidden)
+					return
+				}
+
+				//logger.Error("failed to retrieve tenant", "error", err) nts: TODO: add logger here
+				http.Error(w, "internal server error", http.StatusInternalServerError)
 				return
 			}
 

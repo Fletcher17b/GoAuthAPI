@@ -274,6 +274,8 @@ func TestService_SignupService_DuplicateEmail_Fails(t *testing.T) {
 	require.ErrorIs(t, err, auth.ErrEmailAlreadyExists)
 }
 
+/*
+Deprecated, username is repeatable, emal is not
 func TestService_SignupService_DuplicateUsername_Fails(t *testing.T) {
 	e := newServiceTestSetup(t)
 	username := tests.UniqueUsername()
@@ -284,7 +286,7 @@ func TestService_SignupService_DuplicateUsername_Fails(t *testing.T) {
 	// users.username is globally unique, not per tenant.
 	_, err = e.svc.SignupService(e.ctx, uniqueEmail(t), username, testPassword, e.tenant.ID)
 	require.Error(t, err)
-}
+} */
 
 func TestService_SignupService_SameEmailInDifferentTenant_Succeeds(t *testing.T) {
 	e := newServiceTestSetup(t)
