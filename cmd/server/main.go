@@ -30,8 +30,8 @@ import (
 	luascripts "AuthAPI/main/internal/auth/luascripts"
 	"AuthAPI/main/internal/auth/mail"
 	"AuthAPI/main/internal/auth/ratelimiter"
-	"AuthAPI/main/internal/auth/refresh"
-	"AuthAPI/main/internal/auth/tenants"
+	"AuthAPI/main/internal/auth/repos/refresh"
+	"AuthAPI/main/internal/auth/repos/tenants"
 	"AuthAPI/main/internal/broker"
 	"AuthAPI/main/internal/config"
 	"AuthAPI/main/internal/db"
@@ -63,7 +63,7 @@ func main() {
 		panic(err)
 	}
 
-	database, err := db.Open(cfg.Database)
+	database, err := db.Open(cfg.Database, logger)
 	if err != nil {
 		log.Fatal(err)
 		panic(err)
@@ -72,8 +72,6 @@ func main() {
 	redisoptions, err := config.LoadRedisConfig()
 	if err != nil {
 		log.Fatalf("failed to load Redis config: %v", err)
-		/* log.Fatal(err) */
-		/* panic(err) */
 	}
 	fmt.Printf(
 		"Redis addr=%q protocol=%d db=%d\n",
@@ -100,12 +98,12 @@ func main() {
 		UserRepo:     users.NewUserRepo(cfg.Database.Driver, database),
 		RefreshRepo:  refresh.NewRefreshRepo(cfg.Database.Driver, database),
 		EmailRepo:    mail.NewEmailVerificationRepo(cfg.Database.Driver, database),
+		ConsumerRepo: tenants.NewConsumerRepo(cfg.Database.Driver, database),
 		Mailer:       &cfg.SMTP,
 		PrivateKey:   priv,
 		PublicKey:    pub,
 		TokenSecret:  tokenSecret,
 		OutboxRepo:   outbox.NewOutboxRepo(cfg.Database.Driver, database),
-		TenantRepo:   tenants.NewTenantRepo(cfg.Database.Driver, database),
 		Logger:       logger,
 		Redisclient:  rdb,
 		RedisLimiter: ratelimiter,
@@ -132,13 +130,17 @@ func main() {
 		go worker.Run(ctx)
 	} else if cfg.Database.Driver == "sqlite" && cfg.Environment == "production" {
 		logger.Info("Application running on production mode with sqlite, are you sure of what you're doing?")
+	} else {
+		logger.Error("Unsoportted DB driver")
+		panic("Unsoportted DB driver")
 	}
 
-	/* nts: TODO: rewire the router initiation to pass on Service instead of creating it within the router,
-	also think of passing cfg to the service router for a more elegant way of delivering APP_URL */
+	/* nts: TODO: think of passing cfg to the service router for a more elegant way of delivering APP_URL */
 
-	r := config.InitRouter(cfg, pub, logger, app.TenantRepo, func(r chi.Router) {
-		auth.RegisterRoutes(*app, r, database, cfg.AppBaseURL)
+	service := auth.NewService(database, cfg.AppBaseURL, *app)
+
+	r := config.InitRouter(cfg, pub, logger, app.ConsumerRepo, func(r chi.Router) {
+		auth.RegisterRoutes(*app, r, service, database, cfg.AppBaseURL)
 	})
 
 	srv := &http.Server{
@@ -161,11 +163,11 @@ func main() {
 
 	<-ctx.Done()
 	logger.Error("shutting down...")
-	//rdb.Close()
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil {
+		_ = rdb.Close()
 		error_str := "error during server shutdown: " + err.Error()
 		logger.Error(error_str)
 	}

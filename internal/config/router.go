@@ -3,7 +3,7 @@ package config
 import (
 	"AuthAPI/main/internal/auth"
 	"AuthAPI/main/internal/auth/metrics"
-	"AuthAPI/main/internal/auth/tenants"
+	"AuthAPI/main/internal/auth/repos/tenants"
 	"crypto/rsa"
 	"log/slog"
 	"net/http"
@@ -16,7 +16,7 @@ func InitRouter(
 	cfg *Config,
 	pub *rsa.PublicKey,
 	logger *slog.Logger,
-	tenantrepo tenants.TenantRepository,
+	ConsumerRepo tenants.ConsumerRepository,
 	registerBusinessRoutes func(r chi.Router),
 ) *chi.Mux {
 
@@ -28,7 +28,7 @@ func InitRouter(
 		})
 	})
 
-	//r.Use(auth.TenantMiddleware(tenantrepo))
+	//r.Use(auth.TenantMiddleware(ConsumerRepo))
 	corsOptions := LoadCors(*cfg)
 	r.Use(corsOptions.Handler)
 	r.Use(auth.RequestIDMiddleware)

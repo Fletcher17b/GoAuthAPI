@@ -55,8 +55,15 @@ type SignupRequest struct {
 	Password string `json:"password"`
 }
 
+// Basic RFC 9457 HTTP response
 type ErrorResponse struct {
 	Error string `json:"error"`
+
+	Type     string `json:"type,omitempty"`
+	Title    string `json:"title,omitempty"`
+	Status   int    `json:"status,omitempty"`
+	Detail   string `json:"detail,omitempty"`
+	Instance string `json:"instance,omitempty"`
 }
 
 //////////////////////////////////
@@ -113,9 +120,22 @@ func VerifyEmailURLConstructor(BaseURL, token string) string {
 func writeJSON(
 	w http.ResponseWriter,
 	status int,
-	body any,
+	body ErrorResponse,
 ) {
-	w.Header().Set("Content-Type", "application/json")
+	if body.Type == "" {
+		body.Type = "about:blank"
+	}
+	if body.Title == "" {
+		body.Title = http.StatusText(status)
+	}
+	if body.Status == 0 {
+		body.Status = status
+	}
+	if body.Detail == "" {
+		body.Detail = body.Error
+	}
+
+	w.Header().Set("Content-Type", "application/problem+json")
 	w.WriteHeader(status)
 
 	_ = json.NewEncoder(w).Encode(body)
@@ -125,50 +145,18 @@ func ClientIP(r *http.Request) string {
 	// Whole system should sit behind an API-gateway
 	// So the IP in header should be trustable if
 	// gateway is configured correctly
-	ip := strings.TrimSpace(r.Header.Get("X-Real-IP"))
-
-	if parsed := net.ParseIP(ip); parsed != nil {
-		return parsed.String()
+	if ip := net.ParseIP(strings.TrimSpace(r.Header.Get("X-Real-IP"))); ip != nil {
+		return ip.String()
 	}
 
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
+	if err == nil {
+		if ip := net.ParseIP(host); ip != nil {
+			return ip.String()
+		}
 	}
 
-	return host
-}
-
-// registerHandler godoc
-// @Summary      Register a new user
-// @Description  Creates a new user account using email and password.
-// @Tags         auth
-// @Accept       json
-// @Produce      json
-// @Param        request body object{email=string,password=string} true "Registration request"
-// @Success      201
-// @Failure      400 {object} ErrorResponse
-// @Failure      409 {object} ErrorResponse
-// @Router       /register [post]
-func registerHandler(s *Service) http.HandlerFunc { //nolint:unused
-	return func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			Email    string `json:"email"`
-			Password string `json:"password"`
-		}
-
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, "invalid payload", http.StatusBadRequest)
-			return
-		}
-
-		if err := s.Register(r.Context(), req.Email, req.Password); err != nil {
-			respondJSONError(w, err)
-			return
-		}
-
-		w.WriteHeader(http.StatusCreated)
-	}
+	return ""
 }
 
 // signupHandler godoc
@@ -226,12 +214,15 @@ func signupHandler(s *Service) http.HandlerFunc {
 			tenant.ID,
 		)
 		if err != nil {
-			println(err.Error())
 			respondJSONError(w, err)
 			return
 		}
 
-		writeJSON(w, http.StatusCreated, resp)
+		//writeJSON(w, http.StatusCreated, resp)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+
+		_ = json.NewEncoder(w).Encode(resp)
 	}
 }
 
@@ -323,7 +314,10 @@ func loginHandler(s *Service) http.HandlerFunc {
 		decoder.DisallowUnknownFields()
 
 		if err := decoder.Decode(&req); err != nil {
-			http.Error(w, "invalid JSON body", http.StatusBadRequest)
+			//http.Error(w, "invalid JSON body", http.StatusBadRequest)
+			writeJSON(w, http.StatusBadRequest, ErrorResponse{
+				Error: "invalid JSON body",
+			})
 			return
 		}
 
@@ -710,33 +704,17 @@ func healthhandler(logger *slog.Logger, db *sql.DB) http.HandlerFunc {
 func RegisterRoutes(
 	app app.App,
 	r chi.Router,
+	service *Service,
 	db *sql.DB,
 	app_url string,
 ) {
 
-	/* nts: this look fucking ugly use the fucking struct */
-
-	service := NewService(
-		app.UserRepo,
-		app.RefreshRepo,
-		app.TenantRepo,
-		app.EmailRepo,
-		app.Mailer,
-		app.PrivateKey,
-		app.TokenSecret,
-		app.OutboxRepo,
-		db,
-		app_url,
-		app.RedisLimiter,
-	)
-
 	r.Route("/auth", func(r chi.Router) {
 
-		/*  Two endpoints one to request and one to verify		*/
 		r.Group(func(r chi.Router) {
-			r.Use(TenantMiddleware(app.TenantRepo))
+			r.Use(TenantMiddleware(app.ConsumerRepo))
 			r.Use(RateLimitMiddleware(app.RedisLimiter, app.Logger))
-			r.Post("/password-change", changePasswordHandler(service))
+
 			r.Get("/send-resetemail", sendResetPasswordEmailHandler(service))
 			r.Post("/reset-password", resetPasswordHandler(service))
 
@@ -748,41 +726,28 @@ func RegisterRoutes(
 
 			r.Get("/verify-email", verifyEmailHandler(app.Logger, service))
 			r.Post("/resend-verification", resendVerificationHandler(service))
+
+			r.Post("/consumer/signup", ConsumerSignupHandler(service))
 		})
 
 		r.Group(func(r chi.Router) {
+			r.Use(TenantMiddleware(app.ConsumerRepo))
 			r.Use(JWTMiddleware(app.PublicKey))
 			r.Get("/me", meHandler())
 			r.Post("/revoke-all", revokeAllHandler(service))
+			r.Post("/password-change", changePasswordHandler(service))
 
 		})
 
-		r.Get("/health", healthhandler(app.Logger, db))
-		r.Get("/swagger/*", httpSwagger.WrapHandler)
+		r.Group(func(r chi.Router) {
+			r.Use(RateLimitMiddleware(app.RedisLimiter, app.Logger))
+			r.Get("/health", healthhandler(app.Logger, db))
+			r.Get("/swagger/*", httpSwagger.WrapHandler)
+		})
+
+		/* r.Group(func(r chi.Router) {
+			r.Post()
+		}) */
+
 	})
 }
-
-// Legacy types:
-/* type EmailVerificationRequestPayload struct {
-	UserID uuid.UUID `json:"user_id"`
-	Email  string    `json:"email"`
-
-	EventID         uuid.UUID `json:"event_id"`
-	VerificationUrl string    `json:"verification_url"`
-	ExpiresAt       time.Time `json:"expires_at"`
-} */
-
-/*
-	 type PasswordChangePayload struct {
-		Email  string `json:"email"`
-		Tenant string `json:"tenant"`
-		IP     string `json:"ip"`
-	}
-*/
-/* type PasswordResetRequestedPayload struct {
-	Email     string `json:"email"`
-	ResetLink string `json:"reset_link"`
-	IP        string `json:"ip"`
-	Tenant    string `json:"tenant"`
-}
-*/

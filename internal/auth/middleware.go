@@ -2,10 +2,11 @@ package auth
 
 import (
 	"AuthAPI/main/internal/auth/ratelimiter"
-	"AuthAPI/main/internal/auth/tenants"
+	"AuthAPI/main/internal/auth/repos/tenants"
 	"bytes"
 	"context"
 	"crypto/rsa"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
@@ -20,9 +21,7 @@ import (
 	"github.com/google/uuid"
 )
 
-type ctxKey string
-
-const ContextRequestID ctxKey = "request_id"
+// nts: TODO: Standarize JSON error formats with RFC 7807
 
 const TenantHeader = "X-Tenant"
 
@@ -32,33 +31,36 @@ type DeviceInfo struct {
 	IP        string
 }
 
-const deviceCookie = "device_id" //nolint:unused
+//const deviceCookie = "device_id" //nolint:unused
 
+/*
 func deviceFromRequest(w http.ResponseWriter, r *http.Request) DeviceInfo { //nolint:unused
-	id := strings.TrimSpace(r.Header.Get("X-Device-ID"))
-	if id == "" {
-		if c, err := r.Cookie(deviceCookie); err == nil {
-			id = c.Value
+
+	 	id := strings.TrimSpace(r.Header.Get("X-Device-ID"))
+		if id == "" {
+			if c, err := r.Cookie(deviceCookie); err == nil {
+				id = c.Value
+			}
 		}
-	}
-	if _, err := uuid.Parse(id); err != nil { // reject junk / oversized values
-		id = uuid.NewString()
-		http.SetCookie(w, &http.Cookie{
-			Name:     deviceCookie,
-			Value:    id,
-			Path:     "/",
-			MaxAge:   400 * 24 * 3600,
-			HttpOnly: true,
-			Secure:   true,
-			SameSite: http.SameSiteLaxMode,
-		})
-	}
-	ua := r.UserAgent()
-	if len(ua) > 256 {
-		ua = ua[:256]
-	}
-	return DeviceInfo{ID: id, UserAgent: ua, IP: ClientIP(r)}
-}
+		if _, err := uuid.Parse(id); err != nil { // reject junk / oversized values
+			id = uuid.NewString()
+			http.SetCookie(w, &http.Cookie{
+				Name:     deviceCookie,
+				Value:    id,
+				Path:     "/",
+				MaxAge:   400 * 24 * 3600,
+				HttpOnly: true,
+				Secure:   true,
+				SameSite: http.SameSiteLaxMode,
+			})
+		}
+		ua := r.UserAgent()
+		if len(ua) > 256 {
+			ua = ua[:256]
+		}
+		 return DeviceInfo{ID: id, UserAgent: ua, IP: ClientIP(r)}
+	}*/
+
 func RequestIDFromContext(ctx context.Context) string {
 	if id, ok := ctx.Value(ContextRequestID).(string); ok {
 		return id
@@ -72,6 +74,8 @@ func RequestIDMiddleware(next http.Handler) http.Handler {
 			nts: I dont think requests are gonna have request from the send point so worth
 				 seeing if its better to assign it from here
 		*/
+
+		// nts: TODO: this shit is not logged anywhere
 		reqID := r.Header.Get("X-Request-ID")
 		if reqID == "" {
 			id, err := uuid.NewV7()
@@ -127,6 +131,7 @@ func JWTMiddleware(pub *rsa.PublicKey) func(http.Handler) http.Handler {
 					if _, ok := t.Method.(*jwt.SigningMethodRSA); !ok {
 						return nil, errors.New("unexpected signing method")
 					}
+
 					return pub, nil
 				},
 			)
@@ -142,15 +147,22 @@ func JWTMiddleware(pub *rsa.PublicKey) func(http.Handler) http.Handler {
 				return
 			}
 
+			tenant, ok := TenantFromContext(r.Context())
+			if !ok || claims.ConsumerID != tenant.ID {
+				http.Error(w, "invalid claims", http.StatusUnauthorized)
+				return
+			}
+
 			ctx := context.WithValue(r.Context(), ContextUserID, claims.UserID.String())
 			ctx = context.WithValue(ctx, ContextEmail, claims.Email)
+			//ctx = context.WithValue(ctx, ContextEmail, claims.ConsumerID) // nts: TODO:
 
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}
 }
 
-func TenantMiddleware(repo tenants.TenantRepository) func(http.Handler) http.Handler {
+func TenantMiddleware(repo tenants.ConsumerRepository) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			tenantName := strings.TrimSpace(r.Header.Get(TenantHeader))
@@ -161,7 +173,13 @@ func TenantMiddleware(repo tenants.TenantRepository) func(http.Handler) http.Han
 
 			tenant, err := repo.FindByTenantName(r.Context(), tenantName)
 			if err != nil {
-				http.Error(w, ErrTenantNotFound.Error(), http.StatusUnauthorized)
+				if errors.Is(err, sql.ErrNoRows) {
+					http.Error(w, ErrTenantNotFound.Error(), http.StatusForbidden)
+					return
+				}
+
+				//logger.Error("failed to retrieve tenant", "error", err) nts: TODO: add logger here
+				http.Error(w, "internal server error", http.StatusInternalServerError)
 				return
 			}
 
@@ -169,7 +187,6 @@ func TenantMiddleware(repo tenants.TenantRepository) func(http.Handler) http.Han
 				http.Error(w, ErrTenantInactive.Error(), http.StatusForbidden)
 				return
 			}
-
 			ctx := context.WithValue(r.Context(), ContextTenant, tenant)
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})

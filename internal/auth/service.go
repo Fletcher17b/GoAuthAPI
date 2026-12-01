@@ -2,112 +2,59 @@ package auth
 
 import (
 	"context"
-	"crypto/rsa"
 	"database/sql"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
+	"log/slog"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
 
-	"AuthAPI/main/internal/auth/mail"
+	"AuthAPI/main/internal/auth/app"
 	"AuthAPI/main/internal/auth/metrics"
-	"AuthAPI/main/internal/auth/ratelimiter"
-	auth "AuthAPI/main/internal/auth/refresh"
-	"AuthAPI/main/internal/auth/tenants"
 	"AuthAPI/main/internal/crypto"
 	"AuthAPI/main/internal/models"
-	"AuthAPI/main/internal/outbox"
-	"AuthAPI/main/internal/users"
 )
 
-/*
-const ErrInvalidCredentials error.err = "Invalid Credentials"
-const ErrInvalidToken string = "Invalid Token"
-*/
-
-/*
-	Todo: Switch service struct to use app struct
-*/
-
 type Service struct {
-	db *sql.DB
-
-	users       users.Repository
-	refreshRepo auth.RefreshTokenRepository
-	tenantRepo  tenants.TenantRepository
-
-	emailVerifyrepo mail.EmailVerificationRepository
-	mailer          mail.Mailer
-
-	privateKey *rsa.PrivateKey
-	PublicKey  *rsa.PublicKey
-
-	tokenSecret string
-
-	outboxrepo outbox.OutboxRepo
-	app_url    string
-
-	rateLimiter ratelimiter.RedisLimiter
+	db      *sql.DB
+	app_url string
+	logger  *slog.Logger //nolint:unused
+	//mailer mail.Mailer
+	app app.App
 }
 
 const suspiciousLoginNotifyAt int64 = 5
 
-/*
-const (
-
-	maxFailedAttempts = 5
-	lockoutWindow     = 15 * time.Minute
-
-)
-*/
-
 func NewService(
-	users users.Repository,
-	refreshRepo auth.RefreshTokenRepository,
-	tenantRepo tenants.TenantRepository,
-
-	emailVerifyrepo mail.EmailVerificationRepository,
-	mailer mail.Mailer,
-
-	privateKey *rsa.PrivateKey,
-	tokenSecret string,
-
-	outboxrepo outbox.OutboxRepo,
 	db *sql.DB,
 	app_url string,
 
-	rateLimiter ratelimiter.RedisLimiter,
+	app app.App,
 
 ) *Service {
 	return &Service{
-		users:           users,
-		refreshRepo:     refreshRepo,
-		emailVerifyrepo: emailVerifyrepo,
-		tenantRepo:      tenantRepo,
-		mailer:          mailer,
-		privateKey:      privateKey,
-		tokenSecret:     tokenSecret,
-		outboxrepo:      outboxrepo,
-		db:              db,
-		app_url:         app_url,
-		rateLimiter:     rateLimiter,
+		db:      db,
+		app_url: app_url,
+		app:     app,
 	}
 }
 
+// Deprecated Function
 func (s *Service) Register(ctx context.Context, email, password string) error {
+
 	hash, err := crypto.HashPassword(password)
 	if err != nil {
 		return err
 	}
 
-	if s.emailVerifyrepo == nil {
+	/* if s.app.EmailRepo == nil {
 		panic("emailVerifyrepo not configured")
 	}
 	if s.mailer == nil {
 		panic("mailer not configured")
-	}
+	} */
 
 	now := time.Now()
 
@@ -125,12 +72,12 @@ func (s *Service) Register(ctx context.Context, email, password string) error {
 		UpdatedAt:    now,
 	}
 
-	if err := s.users.Create(ctx, user); err != nil {
+	if err := s.app.UserRepo.Create(ctx, user); err != nil {
 		return wrapUserCreateError(err)
 	}
 
 	rawToken := uuid.NewString()
-	tokenHash := crypto.HashToken(rawToken, s.tokenSecret)
+	tokenHash := crypto.HashToken(rawToken, s.app.TokenSecret)
 
 	tokenid, err := uuid.NewV7()
 	if err != nil {
@@ -144,18 +91,15 @@ func (s *Service) Register(ctx context.Context, email, password string) error {
 		CreatedAt: now,
 	}
 
-	if err := s.emailVerifyrepo.Create(ctx, token); err != nil {
+	if err := s.app.EmailRepo.Create(ctx, token); err != nil {
 		return err
 	}
 
 	// nts: Outdated endpoint no refactor needed
-	go s.mailer.SendVerificationEmail(email, rawToken) //nolint:errcheck
 
 	return nil
 
 }
-
-// nts: TODO: refactor databuilder to return a collapsed struct instead of a bunch of models
 
 type SignUpDataBundle struct {
 	User                   *models.User
@@ -169,8 +113,8 @@ type SignUpDataBundle struct {
 	PlainEmailToken   string
 }
 
-// signupDataBuilder is a helper function that constructs and fills out the models used in the operation.
-// Returns (User, EmailVerificationToken, RefreshToken, OutboxEvent, UserInfo, plainRefreshToken, error) models
+// helper function that constructs and fills out the models used in the signup operation.
+// Returns the DataBundle (see above)
 func (s *Service) signUpDataBuilder(
 	email, username, password, clientID, tenantN string,
 	tenantID uuid.UUID,
@@ -192,7 +136,7 @@ func (s *Service) signUpDataBuilder(
 		ID:           userID,
 		Email:        email,
 		PasswordHash: &hash,
-		Tenant_ID:    tenantID,
+		TenantID:     tenantID,
 		IsActive:     false,
 		CreatedAt:    now,
 		UpdatedAt:    now,
@@ -200,7 +144,7 @@ func (s *Service) signUpDataBuilder(
 
 	// Email verification token
 	emailPlainToken, emailVerificationToken, err :=
-		GenerateEmailVerificationToken(userID, s.tokenSecret)
+		GenerateEmailVerificationToken(userID, s.app.TokenSecret)
 	if err != nil {
 		return nil, err
 	}
@@ -218,7 +162,7 @@ func (s *Service) signUpDataBuilder(
 			uuid.Nil,
 			tenantID,
 			clientID,
-			s.tokenSecret,
+			s.app.TokenSecret,
 		)
 	if err != nil {
 		return nil, err
@@ -301,7 +245,8 @@ func (s *Service) signUpDataBuilder(
 	}, nil
 }
 
-// signUpTransaction transaction takes the prebuilt models and commits them in a single transaction
+// signUpTransaction transaction takes the prebuilt models and commits them
+// in a single atomic transaction
 func (s *Service) signUpTransaction(
 	ctx context.Context,
 	user *models.User,
@@ -318,19 +263,19 @@ func (s *Service) signUpTransaction(
 		_ = tx.Rollback()
 	}()
 
-	if err := s.users.CreateTx(ctx, tx, user); err != nil {
+	if err := s.app.UserRepo.CreateTx(ctx, tx, user); err != nil {
 		return wrapUserCreateError(err)
 	}
-	if err := s.emailVerifyrepo.CreateTx(ctx, tx, emailtoken); err != nil {
+	if err := s.app.EmailRepo.CreateTx(ctx, tx, emailtoken); err != nil {
 		return err
 	}
-	if err := s.refreshRepo.CreateTx(ctx, tx, refresh); err != nil {
+	if err := s.app.RefreshRepo.CreateTx(ctx, tx, refresh); err != nil {
 		return err
 	}
-	if err := s.outboxrepo.CreateTx(ctx, tx, outbox); err != nil {
+	if err := s.app.OutboxRepo.CreateTx(ctx, tx, outbox); err != nil {
 		return err
 	}
-	if err := s.outboxrepo.CreateTx(ctx, tx, outbox_mail); err != nil {
+	if err := s.app.OutboxRepo.CreateTx(ctx, tx, outbox_mail); err != nil {
 		return err
 	}
 
@@ -342,7 +287,7 @@ func (s *Service) signUpTransaction(
 func (s *Service) signupResponseBuilder(
 	user *models.User, userinfo UserInfo, refreshToken string,
 ) (*SignupResponseRefactor, error) {
-	accessToken, err := GenerateAccessToken(user.ID, user.Email, s.privateKey)
+	accessToken, err := GenerateAccessToken(user.ID, user.Email, user.TenantID, s.app.PrivateKey)
 	if err != nil {
 		return nil, err
 	}
@@ -367,11 +312,14 @@ func (s *Service) SignupService(
 	if err != nil {
 		return nil, err
 	}
-	clientID := signClientID(cId, []byte(s.tokenSecret))
+	clientID := signClientID(cId, []byte(s.app.TokenSecret))
 	tenant_model, OK := TenantFromContext(ctx)
 	if !OK {
 		return nil, errors.New("couldnt get tenant")
 	}
+
+	/* comparing_username, err := s.app.UserRepo.FindByEmail(ctx, email, tenant)
+	if   */
 
 	tenant_name := tenant_model.TenantName
 
@@ -398,9 +346,9 @@ func (s *Service) SignupService(
 }
 
 func (s *Service) VerifyEmail(ctx context.Context, rawToken string) error {
-	tokenHash := crypto.HashToken(rawToken, s.tokenSecret)
+	tokenHash := crypto.HashToken(rawToken, s.app.TokenSecret)
 
-	token, err := s.emailVerifyrepo.FindValidByHash(ctx, tokenHash)
+	token, err := s.app.EmailRepo.FindValidByHash(ctx, tokenHash)
 	if err != nil {
 		return ErrInvalidVerificationToken
 	}
@@ -411,11 +359,11 @@ func (s *Service) VerifyEmail(ctx context.Context, rawToken string) error {
 
 	now := time.Now()
 
-	if err := s.emailVerifyrepo.MarkUsed(ctx, token.ID, now); err != nil {
+	if err := s.app.EmailRepo.MarkUsed(ctx, token.ID, now); err != nil {
 		return err
 	}
 
-	return s.users.ActivateUser(ctx, token.UserID)
+	return s.app.UserRepo.ActivateUser(ctx, token.UserID)
 }
 
 func (s *Service) ResendVerification(ctx context.Context, email string) error {
@@ -423,7 +371,7 @@ func (s *Service) ResendVerification(ctx context.Context, email string) error {
 	if !ok || tenant == nil {
 		return ErrTenantNotFound
 	}
-	user, err := s.users.FindByEmail(ctx, email, tenant.ID)
+	user, err := s.app.UserRepo.FindByEmail(ctx, email, tenant.ID)
 	if err != nil {
 		return nil
 	}
@@ -434,29 +382,71 @@ func (s *Service) ResendVerification(ctx context.Context, email string) error {
 		return nil
 	}
 
-	_ = s.emailVerifyrepo.DeleteByUserID(ctx, user.ID)
+	_ = s.app.EmailRepo.DeleteByUserID(ctx, user.ID) //invalidate previous
 
-	rawToken := uuid.NewString()
-	tokenHash := crypto.HashToken(rawToken, s.tokenSecret)
-
-	tokenid, err := uuid.NewV7()
+	EmailEventID, err := uuid.NewV7()
+	if err != nil {
+		return err
+	}
+	emailPlainToken, emailVerificationToken,
+		err := GenerateEmailVerificationToken(user.ID, s.app.TokenSecret)
 	if err != nil {
 		return err
 	}
 
-	token := &models.EmailVerificationToken{
-		ID:        tokenid,
-		UserID:    user.ID,
-		TokenHash: tokenHash,
-		ExpiresAt: time.Now().Add(24 * time.Hour),
-		CreatedAt: time.Now(),
+	verificationURL := VerifyEmailURLConstructor(s.app_url, emailPlainToken)
+
+	payloadData := models.EmailVerificationRequestPayload{
+		VerificationUrl: verificationURL,
+		ExpiresAt:       emailVerificationToken.ExpiresAt,
 	}
 
-	if err := s.emailVerifyrepo.Create(ctx, token); err != nil {
+	emailPayload := models.EmailPayloadContext{
+		Tenant:      tenant.TenantName,
+		UserID:      user.ID,
+		Email:       user.Email,
+		Username:    user.Username,
+		EventID:     EmailEventID,
+		PayloadData: payloadData,
+	}
+
+	jsoned_payload, err := json.Marshal(emailPayload)
+	if err != nil {
+		return err
+	}
+	now := time.Now()
+
+	emailVerificationEvent := &models.OutboxEvent{
+		ID:          EmailEventID,
+		EventType:   models.EmailConsumerVerificationRequested,
+		Status:      models.StatusPending,
+		Payload:     jsoned_payload,
+		NextRetryAt: now,
+		CreatedAt:   now,
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	if err := s.app.OutboxRepo.CreateTx(ctx, tx, emailVerificationEvent); err != nil {
 		return err
 	}
 
-	return s.mailer.SendVerificationEmail(user.Email, rawToken)
+	if err := s.app.EmailRepo.Create(ctx, emailVerificationToken); err != nil {
+		return err
+	}
+
+	err = tx.Commit()
+	if err != nil {
+		return err
+	}
+
+	return nil
 }
 
 /*
@@ -523,7 +513,7 @@ func (s *Service) Login(
 		return ErrInvalidCredentials
 	}
 
-	user, err := s.users.FindByEmail(ctx, email, tenant.ID)
+	user, err := s.app.UserRepo.FindByEmail(ctx, email, tenant.ID)
 	if err != nil {
 		if !errors.Is(err, sql.ErrNoRows) {
 			return "", "", "", err
@@ -532,7 +522,7 @@ func (s *Service) Login(
 	}
 
 	if user == nil || user.PasswordHash == nil {
-		_, errf = s.rateLimiter.RecordLoginFailure(ctx, req_ip, email, suspiciousLoginNotifyAt) // nts: TODO: consumer policy enters here
+		_, errf = s.app.RedisLimiter.RecordLoginFailure(ctx, req_ip, email, suspiciousLoginNotifyAt) // nts: TODO: consumer policy enters here
 		if errf != nil {
 			return "", "", "", errf
 		}
@@ -541,7 +531,7 @@ func (s *Service) Login(
 	}
 
 	if err := crypto.ComparePassword(*user.PasswordHash, password); err != nil {
-		send_suspiciousactivityemail, errf = s.rateLimiter.RecordLoginFailure(ctx, req_ip, email, suspiciousLoginNotifyAt) // nts: TODO: consumer policy enters here
+		send_suspiciousactivityemail, errf = s.app.RedisLimiter.RecordLoginFailure(ctx, req_ip, email, suspiciousLoginNotifyAt) // nts: TODO: consumer policy enters here
 		if errf != nil {
 			return "", "", "", errf
 		}
@@ -557,7 +547,7 @@ func (s *Service) Login(
 				return "", "", "", loginFailed()
 			}
 
-			if err := s.outboxrepo.CreateTx(ctx, tx, susloginevent); err != nil {
+			if err := s.app.OutboxRepo.CreateTx(ctx, tx, susloginevent); err != nil {
 				return "", "", "", err
 			}
 
@@ -574,7 +564,7 @@ func (s *Service) Login(
 		return "", "", "", ErrUserLockedout
 	}
 
-	access, err := GenerateAccessToken(user.ID, user.Email, s.privateKey)
+	access, err := GenerateAccessToken(user.ID, user.Email, user.TenantID, s.app.PrivateKey)
 	if err != nil {
 		return "", "", "", err
 	}
@@ -583,14 +573,14 @@ func (s *Service) Login(
 	if err != nil {
 		return "", "", "", err
 	}
-	clientID := signClientID(cId, []byte(s.tokenSecret))
+	clientID := signClientID(cId, []byte(s.app.TokenSecret))
 
 	familyID, err := uuid.NewV7()
 	if err != nil {
 		return "", "", "", err
 	}
 	// nts uuid.nil is used here but further down in the repository layer it is converted to nil and stored that way in the DB
-	refreshPlain, refreshModel, err := GenerateRefreshToken(user.ID, familyID, uuid.Nil, user.Tenant_ID, clientID, s.tokenSecret)
+	refreshPlain, refreshModel, err := GenerateRefreshToken(user.ID, familyID, uuid.Nil, user.TenantID, clientID, s.app.TokenSecret)
 	if err != nil {
 		return "", "", "", err
 	}
@@ -635,11 +625,11 @@ func (s *Service) Login(
 		_ = tx.Rollback()
 	}()
 
-	if err := s.outboxrepo.CreateTx(ctx, tx, LoginOutbox); err != nil {
+	if err := s.app.OutboxRepo.CreateTx(ctx, tx, LoginOutbox); err != nil {
 		return "", "", "", err
 	}
 
-	if err := s.refreshRepo.CreateTx(ctx, tx, refreshModel); err != nil {
+	if err := s.app.RefreshRepo.CreateTx(ctx, tx, refreshModel); err != nil {
 		return "", "", "", err
 	}
 
@@ -650,56 +640,13 @@ func (s *Service) Login(
 	return access, refreshPlain, clientID, nil
 }
 
-func (s *Service) enqueueNewDeviceEmailTx( //nolint:unused
-	ctx context.Context,
-	tx *sql.Tx,
-	user *models.User,
-	tenant *models.Tenant,
-	dev DeviceInfo,
-) error {
-	eventID, err := uuid.NewV7()
-	if err != nil {
-		return err
-	}
-
-	now := time.Now()
-
-	payload, err := json.Marshal(models.EmailPayloadContext{
-		Tenant:  tenant.TenantName,
-		UserID:  user.ID,
-		Email:   user.Email,
-		EventID: eventID,
-		IP:      dev.IP,
-		PayloadData: models.NewDeviceLoginPayload{
-			UserAgent:        dev.UserAgent,
-			IP:               dev.IP,
-			LoginAt:          now,
-			SecureAccountURL: s.app_url + "/forgot-password", // point at your frontend route
-		},
-	})
-	if err != nil {
-		return err
-	}
-
-	return s.outboxrepo.CreateTx(ctx, tx, &models.OutboxEvent{
-		ID:            eventID,
-		AggregateType: "user",
-		AggregateID:   user.ID,
-		EventType:     models.EmailNewDeviceLogin,
-		Status:        models.StatusPending,
-		Payload:       payload,
-		CreatedAt:     now,
-		NextRetryAt:   now,
-	})
-}
-
 func (s *Service) rotateHelper(ctx context.Context, refreshToken string) (string, *models.RefreshToken, error) {
 	tenant, ok := TenantFromContext(ctx)
 	if !ok || tenant == nil {
 		return "", nil, ErrTenantNotFound
 	}
 
-	hash := crypto.HashToken(refreshToken, s.tokenSecret)
+	hash := crypto.HashToken(refreshToken, s.app.TokenSecret)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return "", nil, err
@@ -708,7 +655,7 @@ func (s *Service) rotateHelper(ctx context.Context, refreshToken string) (string
 		_ = tx.Rollback()
 	}()
 
-	old, err := s.refreshRepo.FindbyHash(ctx, tx, hash, tenant.ID)
+	old, err := s.app.RefreshRepo.FindbyHash(ctx, tx, hash, tenant.ID)
 	if err != nil {
 		return "", nil, ErrInvalidToken
 	}
@@ -718,7 +665,7 @@ func (s *Service) rotateHelper(ctx context.Context, refreshToken string) (string
 	}
 
 	if old.RevokedAt != nil {
-		err = s.refreshRepo.RevokeAllForFamily(ctx, tx, old.FamilyID, tenant.ID)
+		err = s.app.RefreshRepo.RevokeAllForFamily(ctx, tx, old.FamilyID, tenant.ID)
 		if err != nil {
 			return "", nil, err
 		}
@@ -731,7 +678,7 @@ func (s *Service) rotateHelper(ctx context.Context, refreshToken string) (string
 		return "", nil, ErrRefreshReuse
 	}
 
-	if err := s.refreshRepo.Revoke(ctx, tx, old.ID, tenant.ID); err != nil {
+	if err := s.app.RefreshRepo.Revoke(ctx, tx, old.ID, tenant.ID); err != nil {
 		return "", nil, err
 	}
 
@@ -741,14 +688,14 @@ func (s *Service) rotateHelper(ctx context.Context, refreshToken string) (string
 		old.ID,
 		tenant.ID,
 		old.ClientID,
-		s.tokenSecret,
+		s.app.TokenSecret,
 	)
 
 	if err != nil {
 		return "", nil, err
 	}
 
-	if err := s.refreshRepo.CreateTx(ctx, tx, model); err != nil {
+	if err := s.app.RefreshRepo.CreateTx(ctx, tx, model); err != nil {
 		return "", nil, err
 	}
 
@@ -765,7 +712,7 @@ func (s *Service) Refresh(ctx context.Context, refreshToken string) (string, str
 		return "", "", time.Time{}, err
 	}
 
-	user, err := s.users.FindByID(ctx, newModel.UserID)
+	user, err := s.app.UserRepo.FindByID(ctx, newModel.UserID)
 	if err != nil {
 		return "", "", time.Time{}, err
 	}
@@ -773,7 +720,8 @@ func (s *Service) Refresh(ctx context.Context, refreshToken string) (string, str
 	access, err := GenerateAccessToken(
 		user.ID,
 		user.Email,
-		s.privateKey,
+		user.TenantID,
+		s.app.PrivateKey,
 	)
 	if err != nil {
 		return "", "", time.Time{}, err
@@ -789,9 +737,9 @@ func (s *Service) Logout(ctx context.Context, refreshToken string) error {
 		return ErrTenantNotFound
 	}
 
-	hash := crypto.HashToken(refreshToken, s.tokenSecret)
+	hash := crypto.HashToken(refreshToken, s.app.TokenSecret)
 
-	rt, err := s.refreshRepo.FindValidByHash(ctx, hash, tenant.ID)
+	rt, err := s.app.RefreshRepo.FindValidByHash(ctx, hash, tenant.ID)
 	if err != nil {
 		return ErrInvalidToken
 	}
@@ -805,7 +753,7 @@ func (s *Service) Logout(ctx context.Context, refreshToken string) error {
 		_ = tx.Rollback()
 	}()
 
-	if err := s.refreshRepo.Revoke(ctx, tx, rt.ID, tenant.ID); err != nil {
+	if err := s.app.RefreshRepo.Revoke(ctx, tx, rt.ID, tenant.ID); err != nil {
 		return err
 	}
 	err = tx.Commit()
@@ -820,7 +768,7 @@ func (s *Service) RevokeAll(ctx context.Context, userID uuid.UUID) error {
 	if !ok || tenant == nil {
 		return ErrTenantNotFound
 	}
-	return s.refreshRepo.RevokeAllForUser(ctx, userID, tenant.ID)
+	return s.app.RefreshRepo.RevokeAllForUser(ctx, userID, tenant.ID)
 }
 
 /*
@@ -832,7 +780,7 @@ implement IP picking and email send
 /*
 Change password:
 
-	Used when user wants to change its password manualy
+	Used when user wants to change its password willingly
 	User knows its password and account isnt stolen
 */
 func (s *Service) ChangePassword(ctx context.Context, req ChangePasswordRequest, ip string) error {
@@ -842,9 +790,7 @@ func (s *Service) ChangePassword(ctx context.Context, req ChangePasswordRequest,
 		return ErrTenantNotFound
 	}
 
-	/* Add here JWT functionality */
-
-	user, err := s.users.FindByEmail(ctx, req.Email, tenant.ID)
+	user, err := s.app.UserRepo.FindByEmail(ctx, req.Email, tenant.ID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrInvalidCredentials
@@ -869,7 +815,7 @@ func (s *Service) ChangePassword(ctx context.Context, req ChangePasswordRequest,
 		_ = tx.Rollback()
 	}()
 
-	err = s.users.ChangePassword(ctx, tx, user.ID, hashedpassword)
+	err = s.app.UserRepo.ChangePassword(ctx, tx, user.ID, hashedpassword)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrInvalidCredentials
@@ -908,7 +854,7 @@ func (s *Service) ChangePassword(ctx context.Context, req ChangePasswordRequest,
 		NextRetryAt: now.Add(time.Minute * 5),
 	}
 
-	err = s.outboxrepo.CreateTx(ctx, tx, newoutboxevent)
+	err = s.app.OutboxRepo.CreateTx(ctx, tx, newoutboxevent)
 	if err != nil {
 		return err
 	}
@@ -936,7 +882,7 @@ func (s *Service) RequestResetPassword(ctx context.Context, email string, ip str
 	if !ok || tenant == nil {
 		return ErrTenantNotFound
 	}
-	user, err := s.users.FindByEmail(ctx, email, tenant.ID)
+	user, err := s.app.UserRepo.FindByEmail(ctx, email, tenant.ID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
@@ -944,7 +890,7 @@ func (s *Service) RequestResetPassword(ctx context.Context, email string, ip str
 		return err
 	}
 
-	plainToken, resetModel, err := GeneratePasswordResetToken(user.ID, tenant.ID, s.tokenSecret)
+	plainToken, resetModel, err := GeneratePasswordResetToken(user.ID, tenant.ID, s.app.TokenSecret)
 
 	if err != nil {
 		return err
@@ -996,15 +942,15 @@ func (s *Service) RequestResetPassword(ctx context.Context, email string, ip str
 		_ = tx.Rollback()
 	}()
 
-	if err := s.refreshRepo.CreateResetTokenTx(ctx, tx, *resetModel); err != nil {
+	if err := s.app.RefreshRepo.CreateResetTokenTx(ctx, tx, *resetModel); err != nil {
 		return err
 	}
 
-	if err := s.outboxrepo.CreateTx(ctx, tx, newoutbox); err != nil {
+	if err := s.app.OutboxRepo.CreateTx(ctx, tx, newoutbox); err != nil {
 		return err
 	}
 
-	if err := s.refreshRepo.RevokePreviousResetTokens(ctx, tx, tenant.ID, user.ID); err != nil {
+	if err := s.app.RefreshRepo.RevokePreviousResetTokens(ctx, tx, tenant.ID, user.ID); err != nil {
 		return err
 	}
 
@@ -1027,7 +973,7 @@ func (s *Service) ResetPassword(ctx context.Context, rawToken string, newPasswor
 		return ErrTenantNotFound
 	}
 
-	hash := crypto.HashToken(rawToken, s.tokenSecret)
+	hash := crypto.HashToken(rawToken, s.app.TokenSecret)
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -1037,7 +983,7 @@ func (s *Service) ResetPassword(ctx context.Context, rawToken string, newPasswor
 		_ = tx.Rollback()
 	}()
 
-	resetToken, err := s.refreshRepo.FindValidResetTokenTx(ctx, tx, hash, tenant.ID)
+	resetToken, err := s.app.RefreshRepo.FindValidResetTokenTx(ctx, tx, hash, tenant.ID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			println("ping")
@@ -1051,19 +997,19 @@ func (s *Service) ResetPassword(ctx context.Context, rawToken string, newPasswor
 		return err
 	}
 
-	if err := s.users.ChangePassword(ctx, tx, resetToken.UserID, hashedPassword); err != nil {
+	if err := s.app.UserRepo.ChangePassword(ctx, tx, resetToken.UserID, hashedPassword); err != nil {
 		return err
 	}
 
-	if err := s.refreshRepo.MarkResetTokenUsedTx(ctx, tx, resetToken.ID); err != nil {
+	if err := s.app.RefreshRepo.MarkResetTokenUsedTx(ctx, tx, resetToken.ID); err != nil {
 		return err
 	}
 
-	if err := s.refreshRepo.RevokeAllForUser(ctx, resetToken.UserID, tenant.ID); err != nil {
+	if err := s.app.RefreshRepo.RevokeAllForUser(ctx, resetToken.UserID, tenant.ID); err != nil {
 		return err
 	}
 
-	user, err := s.users.FindByID(ctx, resetToken.UserID)
+	user, err := s.app.UserRepo.FindByID(ctx, resetToken.UserID)
 	if err != nil {
 		return err
 	}
@@ -1098,11 +1044,141 @@ func (s *Service) ResetPassword(ctx context.Context, rawToken string, newPasswor
 		NextRetryAt: now.Add(time.Minute * 5),
 	}
 
-	if err := s.outboxrepo.CreateTx(ctx, tx, confirmEvent); err != nil {
+	if err := s.app.OutboxRepo.CreateTx(ctx, tx, confirmEvent); err != nil {
 		return err
 	}
 
 	return tx.Commit()
+}
+
+type consumersignupbundle struct {
+	create      *models.OutboxEvent
+	createemail *models.OutboxEvent
+}
+
+func (s *Service) consumerSignupOutboxing(newconsumer *models.Tenant) (*consumersignupbundle, error) {
+
+	OBXE_CrteID, err := uuid.NewV7()
+	if err != nil {
+		return nil, err
+	}
+
+	OBXE_CrtdEmailID, err := uuid.NewV7()
+	if err != nil {
+		return nil, err
+	}
+
+	// Consumer Create Outbox Event
+	obxe_crte_payload, err := json.Marshal(newconsumer)
+	if err != nil {
+		return nil, err
+	}
+
+	// nts: TODO: Create EmailVerificationToken specific method
+	emailPlainToken, emailVerificationToken,
+		err := GenerateEmailVerificationToken(newconsumer.ID, s.app.TokenSecret)
+	if err != nil {
+		return nil, err
+	}
+	verificationURL := VerifyEmailURLConstructor(s.app_url, emailPlainToken)
+	EmailpayloadData := models.EmailVerificationRequestPayload{
+		VerificationUrl: verificationURL,
+		ExpiresAt:       emailVerificationToken.ExpiresAt,
+	}
+
+	emailPayload := models.EmailPayloadContext{
+		Tenant:      newconsumer.Name,
+		UserID:      uuid.Nil,
+		Email:       newconsumer.Email,
+		Username:    nil,
+		EventID:     OBXE_CrtdEmailID,
+		PayloadData: EmailpayloadData,
+	}
+
+	emailPayloadMarshalled, err := json.Marshal(emailPayload)
+	if err != nil {
+		return nil, err
+	}
+
+	bundle := &consumersignupbundle{}
+	now := time.Now()
+
+	bundle.create = &models.OutboxEvent{
+		ID:          OBXE_CrteID,
+		EventType:   models.ConsumerCreated,
+		Payload:     obxe_crte_payload,
+		Status:      models.StatusPending,
+		NextRetryAt: now,
+		CreatedAt:   now,
+	}
+
+	bundle.createemail = &models.OutboxEvent{
+		ID:          OBXE_CrtdEmailID,
+		EventType:   models.EmailConsumerVerificationRequested,
+		Payload:     emailPayloadMarshalled,
+		Status:      models.StatusPending,
+		NextRetryAt: now,
+		CreatedAt:   now,
+	}
+
+	return bundle, nil
+}
+
+func (s *Service) ConsumerSignup(ctx context.Context, newconsumer models.Tenant) error {
+
+	DuplicateCheck, err := s.app.ConsumerRepo.FindByTenantName(ctx, newconsumer.TenantName)
+	if err != nil {
+		return err
+	}
+
+	if DuplicateCheck != nil {
+		return errors.New("duplicate Slug")
+	}
+
+	var err2 error
+	newconsumer.ID, err2 = uuid.NewV7()
+	if err2 != nil {
+		return err2
+	}
+
+	newconsumer.Status = models.TenantStatusPending
+	now := time.Now()
+	newconsumer.UpdatedAt, newconsumer.CreatedAt = now, now
+
+	bundle, err := s.consumerSignupOutboxing(&newconsumer)
+	if err != nil {
+		return err
+	}
+
+	// Outboxing
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	// Add Consumer Interface to Service
+
+	if err := s.app.ConsumerRepo.CreateConsumerTx(ctx, tx, &newconsumer); err != nil {
+		return err
+	}
+
+	if err := s.app.OutboxRepo.CreateTx(ctx, tx, bundle.createemail); err != nil {
+		return err
+	}
+
+	if err := s.app.OutboxRepo.CreateTx(ctx, tx, bundle.create); err != nil {
+		return err
+	}
+
+	err = tx.Commit()
+	if err != nil {
+		return err
+	}
+
+	return nil
 }
 
 // Helpers

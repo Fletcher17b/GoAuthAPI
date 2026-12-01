@@ -5,6 +5,13 @@ import (
 	"net/http"
 )
 
+// nts: TODO: Implement RFC 9457 http error format here
+
+// Http response errors
+var (
+	ErrInvalidRequestBody = errors.New("invalid request body")
+)
+
 var (
 	ErrUserLockedout            = errors.New("user locked out, reset password")
 	ErrInvalidCredentials       = errors.New("invalid credentials")
@@ -43,6 +50,8 @@ func mapAuthError(err error) (int, string) {
 		return http.StatusUnauthorized, "refresh token reuse detected"
 	case errors.Is(err, ErrInvalidVerificationToken):
 		return http.StatusBadRequest, "invalid or expired verification token"
+	case errors.Is(err, ErrMissingToken):
+		return http.StatusBadRequest, "missing token"
 	default:
 		return http.StatusInternalServerError, "internal server error"
 	}
